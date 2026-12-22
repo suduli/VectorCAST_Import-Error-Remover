@@ -14,7 +14,9 @@ License: CC0 1.0 Universal
 
 import re
 import os
+import shutil
 import sys
+import tempfile
 import argparse
 from pathlib import Path
 from typing import Optional, List
@@ -129,39 +131,39 @@ class ContentCleaner:
             return False
         
         try:
-            # Read the original content
+            # Read raw bytes so the backup is an exact copy and newlines are kept.
             logger.info(f"Reading file: {path}")
-            with open(path, 'r', encoding='utf-8', errors='replace') as f:
-                original_content = f.read()
-            
+            original_bytes = path.read_bytes()
+            # Strict decoding: a file that isn't valid UTF-8 is left untouched
+            # rather than silently re-encoded with replacement characters.
+            original_content = original_bytes.decode('utf-8')
+
             # Count blocks before cleaning
             block_count = self.count_blocks(original_content)
             if block_count == 0:
                 logger.info("No import failure blocks found in file")
                 return True
-                
+
             logger.info(f"Found {block_count} import failure block(s)")
-            
+
             # Create backup if requested
             if backup:
-                backup_path = path.with_suffix(path.suffix + '.bak')
-                logger.info(f"Creating backup: {backup_path}")
-                with open(backup_path, 'w', encoding='utf-8') as f:
-                    f.write(original_content)
-            
+                backup_path = self._write_backup(path, original_bytes)
+                logger.info(f"Created backup: {backup_path}")
+
             # Clean the content
             cleaned_content = self.clean_content(original_content)
-            
-            # Write cleaned content back to file
+
+            # Write to a temporary file next to the original, then swap it in,
+            # so an interrupted write can never leave a half-written source file.
             logger.info(f"Writing cleaned content to: {path}")
-            with open(path, 'w', encoding='utf-8') as f:
-                f.write(cleaned_content)
-            
+            self._atomic_write(path, cleaned_content.encode('utf-8'))
+
             logger.info(f"Successfully cleaned {block_count} import failure block(s)")
             return True
-            
+
         except UnicodeDecodeError as e:
-            logger.error(f"Unicode decode error: {e}")
+            logger.error(f"File is not valid UTF-8, left unchanged: {e}")
             return False
         except IOError as e:
             logger.error(f"IO error: {e}")
@@ -169,7 +171,37 @@ class ContentCleaner:
         except Exception as e:
             logger.error(f"Unexpected error: {e}")
             return False
-    
+
+    @staticmethod
+    def _write_backup(path: Path, data: bytes) -> Path:
+        """Write a byte-exact backup without overwriting an earlier one."""
+        candidate = path.with_suffix(path.suffix + '.bak')
+        n = 1
+        while True:
+            try:
+                with open(candidate, 'xb') as f:
+                    f.write(data)
+                return candidate
+            except FileExistsError:
+                candidate = path.with_suffix(f"{path.suffix}.bak.{n}")
+                n += 1
+
+    @staticmethod
+    def _atomic_write(path: Path, data: bytes) -> None:
+        """Replace path with data in one step, keeping its permissions."""
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            shutil.copymode(path, tmp_name)
+            os.replace(tmp_name, path)
+        except BaseException:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
     def clean_multiple_files(self, file_paths: List[str], backup: bool = True) -> dict:
         """
         Clean multiple files and return results.
